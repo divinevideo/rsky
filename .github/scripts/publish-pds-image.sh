@@ -14,10 +14,11 @@ mode="${1:?usage: publish-pds-image.sh check|push <local-image> <registry-ref>}"
 local_image="${2:?missing local image}"
 ref="${3:?missing registry reference}"
 
-# The creation time and layer list identify one build and survive a
-# save, load, push and pull unchanged. Two builds of the same commit differ.
+# The creation time, layer list and runtime configuration (command, entrypoint,
+# environment, labels) identify one build and survive a save, load, push and
+# pull unchanged. Two builds of the same commit differ.
 fingerprint() {
-  docker image inspect --format '{{.Created}} {{json .RootFS.Layers}}' "$1"
+  docker image inspect --format '{{.Created}} {{json .RootFS.Layers}} {{json .Config}}' "$1"
 }
 
 # Fails here if the local image is missing, before anything is compared.
