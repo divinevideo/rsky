@@ -33,8 +33,12 @@ local_fingerprint="$(fingerprint "$local_image")"
 tag_status() {
   local host="${ref%%/*}" path="${ref#*/}" token=""
   local name="${path%:*}" tag="${path##*:}"
+  # Explicit returns: this function is called on the left of `||`, where bash
+  # ignores errexit, so a failed token fetch must not fall through to an
+  # unauthenticated request.
   if [[ "${REGISTRY_AUTH:-none}" == "gcloud" ]]; then
-    token="$(gcloud auth print-access-token)"
+    token="$(gcloud auth print-access-token)" || return 1
+    [[ -n "$token" ]] || return 1
   fi
   {
     if [[ -n "$token" ]]; then
@@ -58,8 +62,8 @@ resolve_state() {
       state="absent"
       ;;
     200)
-      docker pull --quiet "$ref" >/dev/null
-      remote_fingerprint="$(fingerprint "$ref")"
+      docker pull --quiet "$ref" >/dev/null || exit 1
+      remote_fingerprint="$(fingerprint "$ref")" || exit 1
       if [[ "$remote_fingerprint" == "$local_fingerprint" ]]; then
         state="same"
       else
