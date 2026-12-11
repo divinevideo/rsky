@@ -14,27 +14,17 @@ name: rsky-pds image
 # nothing. It starts pushing on the first main run after they are set.
 
 on:
+  # No path filter. The Dockerfile copies the whole repository and cargo loads
+  # every workspace member and any .cargo configuration even for
+  # `-p rsky-pds`, so there is no short list of paths that covers every change
+  # able to break this build.
   pull_request:
-    # The Dockerfile copies the whole workspace, and cargo loads every member's
-    # manifest and targets even for `-p rsky-pds`, so a change in any member
-    # can break this build. The filter therefore covers every workspace member,
-    # not only the crates rsky-pds compiles against. A member outside these
-    # globs is still caught when its Cargo.toml changes.
-    paths:
-      - 'rsky*/**'
-      - 'palomar-sync/**'
-      - '**/Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain'
-      - '.dockerignore'
-      - '.github/scripts/smoke-pds-image.sh'
-      - '.github/workflows/pds-image.yml'
   push:
     branches: [main]
   workflow_dispatch:
 
 # Pull requests share a group per ref, so a new push cancels the stale build.
-# Every other run gets a group of its own: a main publish is never cancelled,
+# Every other run gets a group of its own: a main build is never cancelled,
 # and a run queued behind it is never dropped, so each main commit gets a tag.
 concurrency:
   group: pds-image-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -44,7 +34,7 @@ permissions:
   contents: read
 
 env:
-  GCP_REGION: us-central1
+  REGISTRY_HOST: us-central1-docker.pkg.dev
   IMAGE_ARCHIVE: rsky-pds-image.tar
   # A registry is pushed to only when all three of its variables are set, so a
   # half-configured registry is skipped with a warning instead of failing.
@@ -96,7 +86,9 @@ jobs:
         run: bash .github/scripts/smoke-pds-image.sh rsky-pds:local
 
       # The publish job pushes this exact image, so what reaches the registry
-      # is the image that passed the smoke check, not a second build.
+      # is the image that passed the smoke check, not a second build. It is
+      # kept for two weeks so a failed publish can be retried with the same
+      # image instead of a rebuild.
       - name: Save image for publishing
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true')
         run: docker save --output "$IMAGE_ARCHIVE" rsky-pds:local
@@ -107,22 +99,28 @@ jobs:
         with:
           name: rsky-pds-image
           path: ${{ env.IMAGE_ARCHIVE }}
-          retention-days: 1
+          retention-days: 14
           if-no-files-found: error
 
   # Only this job can mint a Google identity token, and it never runs for a
   # pull request, so pull request code cannot reach the registries.
+  #
+  # A tag is written once. publish-pds-image.sh refuses to replace a tag that
+  # already holds a different image, and both registries are checked before
+  # either is written, so a rebuild of an already published commit (a manual
+  # run, a full re-run, or another commit sharing the 7-character prefix)
+  # fails without leaving the tag on two different images.
   publish:
     name: Publish to Artifact Registry
     runs-on: ubuntu-latest
     needs: build
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     timeout-minutes: 30
-    # A push and a manual run of the same commit publish the same tag from two
-    # separate builds. Running them one at a time means the later run rewrites
-    # both registries, so the tag never ends up on different images in each.
+    # One publish per tag at a time. GitHub keeps a single queued job per
+    # group, so a third run for the same tag replaces the queued one. That
+    # loses nothing: every run in the group publishes the same tag.
     concurrency:
-      group: pds-image-publish-${{ github.sha }}
+      group: pds-image-publish-${{ needs.build.outputs.short-sha }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -140,6 +138,12 @@ jobs:
         run: |
           echo "::warning::Skipping the production Artifact Registry push because GCP_PROJECT_ID_PRODUCTION, WORKLOAD_IDENTITY_PROVIDER_PRODUCTION and SERVICE_ACCOUNT_PRODUCTION are not all set. Allow-list divinevideo/rsky in divine-iac-coreconfig workload-identity, then set all three on this repository."
 
+      - name: Checkout code
+        if: env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Download image
         if: env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true'
         uses: actions/download-artifact@v4
@@ -147,39 +151,73 @@ jobs:
           name: rsky-pds-image
 
       - name: Load image
-        id: load
         if: env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true'
         run: docker load --input "$IMAGE_ARCHIVE"
+
+      # Both registries are checked before either is written.
+      - name: Authenticate to production for the tag check
+        if: env.PRODUCTION_READY == 'true'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
+          service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
+
+      - name: Check production tag
+        id: check-production
+        if: env.PRODUCTION_READY == 'true'
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
+        run: |
+          gcloud auth configure-docker "$REGISTRY_HOST" --quiet
+          bash .github/scripts/publish-pds-image.sh check rsky-pds:local \
+            "${REGISTRY_HOST}/${PROJECT_ID}/containers-production/rsky-pds:${SHORT_SHA}"
+
+      - name: Authenticate to staging
+        if: env.STAGING_READY == 'true'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
+          service_account: ${{ vars.SERVICE_ACCOUNT_STAGING }}
+
+      - name: Check staging tag
+        id: check-staging
+        if: env.STAGING_READY == 'true'
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_STAGING }}
+        run: |
+          gcloud auth configure-docker "$REGISTRY_HOST" --quiet
+          bash .github/scripts/publish-pds-image.sh check rsky-pds:local \
+            "${REGISTRY_HOST}/${PROJECT_ID}/containers-staging/rsky-pds:${SHORT_SHA}"
 
       - name: Push to Staging
         id: staging
         if: env.STAGING_READY == 'true'
-        uses: divinevideo/divine-github-actions/docker-push-gcp@v1
-        with:
-          image-name: rsky-pds:local
-          registry-image: rsky-pds
-          tags: ${{ env.SHORT_SHA }}
-          wif-provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
-          service-account: ${{ vars.SERVICE_ACCOUNT_STAGING }}
-          project-id: ${{ vars.GCP_PROJECT_ID_STAGING }}
-          repository: containers-staging
-          region: ${{ env.GCP_REGION }}
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_STAGING }}
+        run: |
+          bash .github/scripts/publish-pds-image.sh push rsky-pds:local \
+            "${REGISTRY_HOST}/${PROJECT_ID}/containers-staging/rsky-pds:${SHORT_SHA}"
 
-      # Runs even when the staging push failed, so a staging problem never
-      # holds back a production image. The job still fails if either push does.
+      # The production steps run even when the staging push failed, so a
+      # staging outage never holds back a production image. They do not run
+      # when either tag check failed. The job still fails if any push does.
+      - name: Authenticate to production
+        id: auth-production
+        if: ${{ !cancelled() && env.PRODUCTION_READY == 'true' && steps.check-production.outcome == 'success' && (steps.check-staging.outcome == 'success' || env.STAGING_READY != 'true') }}
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
+          service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
+
       - name: Push to Production
         id: production
-        if: ${{ !cancelled() && steps.load.outcome == 'success' && env.PRODUCTION_READY == 'true' }}
-        uses: divinevideo/divine-github-actions/docker-push-gcp@v1
-        with:
-          image-name: rsky-pds:local
-          registry-image: rsky-pds
-          tags: ${{ env.SHORT_SHA }}
-          wif-provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
-          service-account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
-          project-id: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
-          repository: containers-production
-          region: ${{ env.GCP_REGION }}
+        if: ${{ !cancelled() && steps.auth-production.outcome == 'success' }}
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
+        run: |
+          gcloud auth configure-docker "$REGISTRY_HOST" --quiet
+          bash .github/scripts/publish-pds-image.sh push rsky-pds:local \
+            "${REGISTRY_HOST}/${PROJECT_ID}/containers-production/rsky-pds:${SHORT_SHA}"
 
       - name: Summary
         if: ${{ !cancelled() }}
