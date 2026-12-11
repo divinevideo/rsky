@@ -52,6 +52,9 @@ jobs:
     outputs:
       short-sha: ${{ steps.meta.outputs.short-sha }}
       publish: ${{ steps.meta.outputs.publish }}
+      # Named per attempt, so the publish job loads the image from the build
+      # it depends on and never one left by another attempt of the same run.
+      artifact-name: rsky-pds-image-${{ github.run_attempt }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -109,7 +112,7 @@ jobs:
         if: steps.meta.outputs.publish == 'true' && env.PUBLISH_READY == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: rsky-pds-image
+          name: rsky-pds-image-${{ github.run_attempt }}
           path: ${{ env.IMAGE_ARCHIVE }}
           retention-days: 14
           if-no-files-found: error
@@ -139,6 +142,8 @@ jobs:
       group: pds-image-publish-${{ needs.build.outputs.short-sha }}
       cancel-in-progress: false
       queue: max
+    # Every action in this job is pinned to a commit, because any of them
+    # could request the job's identity token.
     permissions:
       contents: read
       id-token: write
@@ -153,15 +158,15 @@ jobs:
 
       - name: Checkout code
         if: env.PUBLISH_READY == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Download image
         if: env.PUBLISH_READY == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: rsky-pds-image
+          name: ${{ needs.build.outputs.artifact-name }}
 
       - name: Load image
         if: env.PUBLISH_READY == 'true'
@@ -170,7 +175,7 @@ jobs:
       # Both registries are checked before either is written.
       - name: Authenticate to production for the tag check
         if: env.PUBLISH_READY == 'true'
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
           service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
@@ -186,7 +191,7 @@ jobs:
 
       - name: Authenticate to staging
         if: env.PUBLISH_READY == 'true'
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
           service_account: ${{ vars.SERVICE_ACCOUNT_STAGING }}
@@ -203,7 +208,7 @@ jobs:
 
       - name: Authenticate to production
         if: env.PUBLISH_READY == 'true'
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
           service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
