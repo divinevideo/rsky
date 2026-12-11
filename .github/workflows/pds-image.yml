@@ -122,17 +122,19 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     timeout-minutes: 30
-    # One publish per tag at a time. GitHub keeps a single queued job per
-    # group, so a third run for the same tag replaces the queued one. That
-    # loses nothing: every run in the group publishes the same tag.
+    # One publish per tag at a time. `queue: max` keeps every waiting run
+    # instead of only the newest, so a retry that still holds the originally
+    # published image is never dropped in favour of a rebuild.
     concurrency:
       group: pds-image-publish-${{ needs.build.outputs.short-sha }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write
     env:
       SHORT_SHA: ${{ needs.build.outputs.short-sha }}
+      REGISTRY_AUTH: gcloud
     steps:
       - name: Warn when registry variables are not configured yet
         if: env.PUBLISH_READY != 'true'

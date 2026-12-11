@@ -7,7 +7,8 @@
 #   check  fails if <registry-ref> exists and is a different image
 #   push   does the same check, then pushes unless the same image is there
 #
-# The caller must already be logged in to the registry.
+# The caller must already be logged in to the registry with docker. Set
+# REGISTRY_AUTH=gcloud for Artifact Registry.
 set -euo pipefail
 
 mode="${1:?usage: publish-pds-image.sh check|push <local-image> <registry-ref>}"
@@ -24,27 +25,52 @@ fingerprint() {
 # Fails here if the local image is missing, before anything is compared.
 local_fingerprint="$(fingerprint "$local_image")"
 
-# Sets state to absent, same or different. Any pull failure that is not a
-# plain "no such tag" stops the script, so a registry or login error is never
-# mistaken for a free tag.
+# Asks the registry itself whether the tag exists and returns the HTTP status:
+# 200 for an existing tag, 404 for a missing tag or image. Docker's own error
+# text for a missing tag differs between image stores, so it is not parsed.
+# REGISTRY_AUTH=gcloud sends the active gcloud identity's access token, read
+# by curl from stdin so it never appears in a command line.
+tag_status() {
+  local host="${ref%%/*}" path="${ref#*/}" token=""
+  local name="${path%:*}" tag="${path##*:}"
+  if [[ "${REGISTRY_AUTH:-none}" == "gcloud" ]]; then
+    token="$(gcloud auth print-access-token)"
+  fi
+  {
+    if [[ -n "$token" ]]; then
+      printf 'header = "Authorization: Bearer %s"\n' "$token"
+    fi
+  } | curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    --max-time 30 --retry 2 --config - \
+    --header 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' \
+    "${REGISTRY_SCHEME:-https}://${host}/v2/${name}/manifests/${tag}"
+}
+
+# Sets state to absent, same or different. Anything other than a clear 200 or
+# 404 stops the script, so a registry or login error is never mistaken for a
+# free tag.
 state=""
 resolve_state() {
-  local output
-  if output="$(docker pull "$ref" 2>&1)"; then
-    local remote_fingerprint
-    remote_fingerprint="$(fingerprint "$ref")"
-    if [[ "$remote_fingerprint" == "$local_fingerprint" ]]; then
-      state="same"
-    else
-      state="different"
-    fi
-  elif grep -Eqi 'manifest unknown|name unknown|manifest for .* not found' <<<"$output"; then
-    state="absent"
-  else
-    echo "$output"
-    echo "::error::Could not tell whether ${ref} exists. Nothing was pushed."
-    exit 1
-  fi
+  local status remote_fingerprint
+  status="$(tag_status)" || status="unreachable"
+  case "$status" in
+    404)
+      state="absent"
+      ;;
+    200)
+      docker pull --quiet "$ref" >/dev/null
+      remote_fingerprint="$(fingerprint "$ref")"
+      if [[ "$remote_fingerprint" == "$local_fingerprint" ]]; then
+        state="same"
+      else
+        state="different"
+      fi
+      ;;
+    *)
+      echo "::error::Could not tell whether ${ref} exists (registry answered '${status}'). Nothing was pushed."
+      exit 1
+      ;;
+  esac
 }
 
 resolve_state
