@@ -15,29 +15,40 @@ mode="${1:?usage: publish-pds-image.sh check|push <local-image> <registry-ref>}"
 local_image="${2:?missing local image}"
 ref="${3:?missing registry reference}"
 
-# The image ID is the digest of the whole image configuration, including its
-# layers and build history. It survives a save, load, push and pull unchanged,
-# and two builds of the same commit never share one. If a Docker image store
-# ever reported it differently after a pull, the comparison would fail and
-# nothing would be pushed.
-fingerprint() {
-  docker image inspect --format '{{.Id}}' "$1"
+host="${ref%%/*}"
+path="${ref#*/}"
+name="${path%:*}"
+tag="${path##*:}"
+base_url="${REGISTRY_SCHEME:-https}://${host}/v2/${name}"
+platform_os="${IMAGE_OS:-linux}"
+platform_arch="${IMAGE_ARCH:-amd64}"
+
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+# Two images are the same image when their configuration blobs have the same
+# digest: the configuration covers the layers, the command, the environment
+# and the build history, and two builds of one commit never share it. Docker's
+# own image ID is not used, because it is this digest in one image store and a
+# manifest digest in another. The digest is read from the image archive, which
+# names the configuration blob by its digest in both stores.
+local_config_digest() {
+  local config
+  config="$(docker save "$local_image" | tar --extract --to-stdout manifest.json | jq --raw-output '.[0].Config')" || return 1
+  if [[ "$config" =~ ([0-9a-f]{64}) ]]; then
+    echo "sha256:${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
 }
 
-# Fails here if the local image is missing, before anything is compared.
-local_fingerprint="$(fingerprint "$local_image")"
-
-# Asks the registry itself whether the tag exists and returns the HTTP status:
-# 200 for an existing tag, 404 for a missing tag or image. Docker's own error
-# text for a missing tag differs between image stores, so it is not parsed.
-# REGISTRY_AUTH=gcloud sends the active gcloud identity's access token, read
-# by curl from stdin so it never appears in a command line.
-tag_status() {
-  local host="${ref%%/*}" path="${ref#*/}" token=""
-  local name="${path%:*}" tag="${path##*:}"
-  # Explicit returns: this function is called on the left of `||`, where bash
-  # ignores errexit, so a failed token fetch must not fall through to an
-  # unauthenticated request.
+# Fetches one manifest into $2 and prints the HTTP status. REGISTRY_AUTH=gcloud
+# sends the active gcloud identity's access token, read by curl from stdin so
+# it never appears in a command line. Every failure is an explicit return:
+# callers use this on the left of `||`, where bash ignores errexit, and a
+# failed token fetch must not fall through to an unauthenticated request.
+fetch_manifest() {
+  local reference="$1" output="$2" token=""
   if [[ "${REGISTRY_AUTH:-none}" == "gcloud" ]]; then
     token="$(gcloud auth print-access-token)" || return 1
     [[ -n "$token" ]] || return 1
@@ -46,34 +57,63 @@ tag_status() {
     if [[ -n "$token" ]]; then
       printf 'header = "Authorization: Bearer %s"\n' "$token"
     fi
-  } | curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+  } | curl --silent --show-error --output "$output" --write-out '%{http_code}' \
     --max-time 30 --retry 2 --config - \
     --header 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' \
-    "${REGISTRY_SCHEME:-https}://${host}/v2/${name}/manifests/${tag}"
+    "${base_url}/manifests/${reference}" || return 1
 }
 
-# Sets state to absent, same or different. Anything other than a clear 200 or
-# 404 stops the script, so a registry or login error is never mistaken for a
-# free tag.
+# Prints the configuration digest of the image the tag points at. The tag may
+# hold a single image manifest or an index. For an index, the one entry for
+# this platform is followed. Anything else is an error, never a guess.
+remote_config_digest() {
+  local manifest="$workdir/manifest.json" status digest child
+  digest="$(jq --raw-output '.config.digest // empty' "$workdir/tag.json")" || return 1
+  if [[ -z "$digest" ]]; then
+    child="$(jq --raw-output --arg os "$platform_os" --arg arch "$platform_arch" \
+      '[.manifests[]? | select(.platform.os == $os and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else empty end' \
+      "$workdir/tag.json")" || return 1
+    [[ "$child" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    status="$(fetch_manifest "$child" "$manifest")" || return 1
+    [[ "$status" == "200" ]] || return 1
+    digest="$(jq --raw-output '.config.digest // empty' "$manifest")" || return 1
+  fi
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  echo "$digest"
+}
+
+# Fails here if the local image is missing, before anything is compared.
+if ! local_digest="$(local_config_digest)"; then
+  echo "::error::Could not read the configuration digest of ${local_image}."
+  exit 1
+fi
+
+# Sets state to absent, same or different. The registry's HTTP status decides
+# whether the tag exists: 200 for an existing tag, 404 for a missing tag or
+# image. Docker's own error text for a missing tag differs between image
+# stores, so it is not parsed. Anything other than a clear 200 or 404 stops
+# the script, so a registry or login error is never mistaken for a free tag.
 state=""
 resolve_state() {
-  local status remote_fingerprint
-  status="$(tag_status)" || status="unreachable"
+  local status remote_digest
+  status="$(fetch_manifest "$tag" "$workdir/tag.json")" || status="unavailable"
   case "$status" in
     404)
       state="absent"
       ;;
     200)
-      docker pull --quiet "$ref" >/dev/null || exit 1
-      remote_fingerprint="$(fingerprint "$ref")" || exit 1
-      if [[ "$remote_fingerprint" == "$local_fingerprint" ]]; then
+      if ! remote_digest="$(remote_config_digest)"; then
+        echo "::error::${ref} exists, but its image configuration could not be read. Nothing was pushed."
+        exit 1
+      fi
+      if [[ "$remote_digest" == "$local_digest" ]]; then
         state="same"
       else
         state="different"
       fi
       ;;
     *)
-      echo "::error::Could not tell whether ${ref} exists (registry answered '${status}'). Nothing was pushed."
+      echo "::error::Could not tell whether ${ref} exists (registry lookup result: ${status}). Nothing was pushed."
       exit 1
       ;;
   esac

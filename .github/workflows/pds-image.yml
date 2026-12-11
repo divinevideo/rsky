@@ -100,6 +100,12 @@ jobs:
       - name: Smoke-check image
         run: bash .github/scripts/smoke-pds-image.sh rsky-pds:local
 
+      # Runs the publish script against a throwaway local registry, so its
+      # same-image and different-image decisions are checked on this runner's
+      # Docker before the publish job depends on them.
+      - name: Test publish script
+        run: bash .github/scripts/test-publish-pds-image.sh rsky-pds:local
+
       # The publish job pushes this exact image, so what reaches the registry
       # is the image that passed the smoke check, not a second build. It is
       # kept for two weeks so a failed publish can be retried with the same
