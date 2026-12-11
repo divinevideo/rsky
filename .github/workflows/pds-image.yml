@@ -15,21 +15,14 @@ name: rsky-pds image
 
 on:
   pull_request:
-    # rsky-pds and every workspace crate it compiles against, as reported by
-    # `cargo tree -p rsky-pds --all-features -e normal,build,dev`. Add a crate
-    # here when rsky-pds gains a new path dependency. Every Cargo.toml is
-    # listed because cargo loads all workspace manifests even for `-p rsky-pds`.
+    # The Dockerfile copies the whole workspace, and cargo loads every member's
+    # manifest and targets even for `-p rsky-pds`, so a change in any member
+    # can break this build. The filter therefore covers every workspace member,
+    # not only the crates rsky-pds compiles against. A member outside these
+    # globs is still caught when its Cargo.toml changes.
     paths:
-      - 'rsky-pds/**'
-      - 'rsky-common/**'
-      - 'rsky-crypto/**'
-      - 'rsky-identity/**'
-      - 'rsky-lexicon/**'
-      - 'rsky-oauth/**'
-      - 'rsky-repo/**'
-      - 'rsky-space/**'
-      - 'rsky-space-host/**'
-      - 'rsky-syntax/**'
+      - 'rsky*/**'
+      - 'palomar-sync/**'
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain'
@@ -53,6 +46,10 @@ permissions:
 env:
   GCP_REGION: us-central1
   IMAGE_ARCHIVE: rsky-pds-image.tar
+  # A registry is pushed to only when all three of its variables are set, so a
+  # half-configured registry is skipped with a warning instead of failing.
+  STAGING_READY: ${{ vars.GCP_PROJECT_ID_STAGING != '' && vars.WORKLOAD_IDENTITY_PROVIDER_STAGING != '' && vars.SERVICE_ACCOUNT_STAGING != '' }}
+  PRODUCTION_READY: ${{ vars.GCP_PROJECT_ID_PRODUCTION != '' && vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION != '' && vars.SERVICE_ACCOUNT_PRODUCTION != '' }}
 
 jobs:
   build:
@@ -82,6 +79,7 @@ jobs:
       # on every runner, so the compile is always cold. The GHA cache only
       # saves the runtime-stage layers, which is why it uses mode=min: the
       # builder layer changes with every commit and would never be reused.
+      # A failed cache export must not fail the image build.
       - name: Build image
         uses: docker/build-push-action@v6.17.0
         with:
@@ -92,7 +90,7 @@ jobs:
           load: true
           tags: rsky-pds:local
           cache-from: type=gha,scope=rsky-pds
-          cache-to: type=gha,mode=min,scope=rsky-pds
+          cache-to: type=gha,mode=min,scope=rsky-pds,ignore-error=true
 
       - name: Smoke-check image
         run: bash .github/scripts/smoke-pds-image.sh rsky-pds:local
@@ -100,15 +98,11 @@ jobs:
       # The publish job pushes this exact image, so what reaches the registry
       # is the image that passed the smoke check, not a second build.
       - name: Save image for publishing
-        if: >-
-          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
-          (vars.GCP_PROJECT_ID_STAGING != '' || vars.GCP_PROJECT_ID_PRODUCTION != '')
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true')
         run: docker save --output "$IMAGE_ARCHIVE" rsky-pds:local
 
       - name: Upload image for publishing
-        if: >-
-          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
-          (vars.GCP_PROJECT_ID_STAGING != '' || vars.GCP_PROJECT_ID_PRODUCTION != '')
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && (env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: rsky-pds-image
@@ -124,6 +118,12 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     timeout-minutes: 30
+    # A push and a manual run of the same commit publish the same tag from two
+    # separate builds. Running them one at a time means the later run rewrites
+    # both registries, so the tag never ends up on different images in each.
+    concurrency:
+      group: pds-image-publish-${{ github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -131,27 +131,29 @@ jobs:
       SHORT_SHA: ${{ needs.build.outputs.short-sha }}
     steps:
       - name: Warn when staging registry variables are not configured yet
-        if: vars.GCP_PROJECT_ID_STAGING == ''
+        if: env.STAGING_READY != 'true'
         run: |
-          echo "::warning::Skipping the staging Artifact Registry push because GCP_PROJECT_ID_STAGING is not set. Allow-list divinevideo/rsky in divine-iac-coreconfig workload-identity, then set GCP_PROJECT_ID_STAGING, WORKLOAD_IDENTITY_PROVIDER_STAGING and SERVICE_ACCOUNT_STAGING on this repository."
+          echo "::warning::Skipping the staging Artifact Registry push because GCP_PROJECT_ID_STAGING, WORKLOAD_IDENTITY_PROVIDER_STAGING and SERVICE_ACCOUNT_STAGING are not all set. Allow-list divinevideo/rsky in divine-iac-coreconfig workload-identity, then set all three on this repository."
 
       - name: Warn when production registry variables are not configured yet
-        if: vars.GCP_PROJECT_ID_PRODUCTION == ''
+        if: env.PRODUCTION_READY != 'true'
         run: |
-          echo "::warning::Skipping the production Artifact Registry push because GCP_PROJECT_ID_PRODUCTION is not set. Allow-list divinevideo/rsky in divine-iac-coreconfig workload-identity, then set GCP_PROJECT_ID_PRODUCTION, WORKLOAD_IDENTITY_PROVIDER_PRODUCTION and SERVICE_ACCOUNT_PRODUCTION on this repository."
+          echo "::warning::Skipping the production Artifact Registry push because GCP_PROJECT_ID_PRODUCTION, WORKLOAD_IDENTITY_PROVIDER_PRODUCTION and SERVICE_ACCOUNT_PRODUCTION are not all set. Allow-list divinevideo/rsky in divine-iac-coreconfig workload-identity, then set all three on this repository."
 
       - name: Download image
-        if: vars.GCP_PROJECT_ID_STAGING != '' || vars.GCP_PROJECT_ID_PRODUCTION != ''
+        if: env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true'
         uses: actions/download-artifact@v4
         with:
           name: rsky-pds-image
 
       - name: Load image
-        if: vars.GCP_PROJECT_ID_STAGING != '' || vars.GCP_PROJECT_ID_PRODUCTION != ''
+        id: load
+        if: env.STAGING_READY == 'true' || env.PRODUCTION_READY == 'true'
         run: docker load --input "$IMAGE_ARCHIVE"
 
       - name: Push to Staging
-        if: vars.GCP_PROJECT_ID_STAGING != ''
+        id: staging
+        if: env.STAGING_READY == 'true'
         uses: divinevideo/divine-github-actions/docker-push-gcp@v1
         with:
           image-name: rsky-pds:local
@@ -163,8 +165,11 @@ jobs:
           repository: containers-staging
           region: ${{ env.GCP_REGION }}
 
+      # Runs even when the staging push failed, so a staging problem never
+      # holds back a production image. The job still fails if either push does.
       - name: Push to Production
-        if: vars.GCP_PROJECT_ID_PRODUCTION != ''
+        id: production
+        if: ${{ !cancelled() && steps.load.outcome == 'success' && env.PRODUCTION_READY == 'true' }}
         uses: divinevideo/divine-github-actions/docker-push-gcp@v1
         with:
           image-name: rsky-pds:local
@@ -177,13 +182,14 @@ jobs:
           region: ${{ env.GCP_REGION }}
 
       - name: Summary
+        if: ${{ !cancelled() }}
         env:
-          STAGING: ${{ vars.GCP_PROJECT_ID_STAGING != '' && 'pushed' || 'skipped, variables not set' }}
-          PRODUCTION: ${{ vars.GCP_PROJECT_ID_PRODUCTION != '' && 'pushed' || 'skipped, variables not set' }}
+          STAGING: ${{ steps.staging.outcome }}
+          PRODUCTION: ${{ steps.production.outcome }}
         run: |
           {
             printf -- '### rsky-pds image\n\n'
             printf -- '- **Tag:** %s\n' "$SHORT_SHA"
-            printf -- '- **containers-staging:** %s\n' "$STAGING"
-            printf -- '- **containers-production:** %s\n' "$PRODUCTION"
+            printf -- '- **containers-staging:** %s\n' "${STAGING:-skipped}"
+            printf -- '- **containers-production:** %s\n' "${PRODUCTION:-skipped}"
           } >> "$GITHUB_STEP_SUMMARY"
