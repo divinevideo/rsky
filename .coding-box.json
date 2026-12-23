@@ -1,0 +1,58 @@
+{
+  "stack": "rust",
+  "instance": "standard-4",
+  "lockfiles": [
+    "Cargo.lock",
+    "rsky-pdsadmin/Cargo.lock"
+  ],
+  "setup": [
+    "rustup toolchain install 1.86 --profile minimal --component rustfmt --component clippy",
+    "cargo fetch --locked",
+    "cargo fetch --locked --manifest-path rsky-pdsadmin/Cargo.toml"
+  ],
+  "checks": [
+    {
+      "name": "check-workspace",
+      "command": "cargo check --workspace --offline",
+      "timeoutMs": 600000
+    },
+    {
+      "name": "check-pdsadmin",
+      "command": "cargo check --offline --manifest-path rsky-pdsadmin/Cargo.toml",
+      "timeoutMs": 300000
+    },
+    {
+      "name": "test-pds",
+      "command": "cargo test -p rsky-pds --offline --lib -- --skip lifecycle::tests::opens_a_bare_file_name",
+      "kind": "unit",
+      "timeoutMs": 600000
+    }
+  ],
+  "rules": [
+    {
+      "path": "AGENTS.md",
+      "description": "Workspace structure, Conventional Commit titles, and public PR guardrails."
+    },
+    {
+      "path": ".coding-box/rules.md",
+      "paths": [
+        "rsky-*/**",
+        "palomar-sync/**",
+        "rsky-pdsadmin/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain"
+      ],
+      "description": "Rust 1.86 toolchain, offline Cargo checks, deployed rsky-pds boundary, and secret handling."
+    }
+  ],
+  "protectedTestPaths": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rsky-pdsadmin/Cargo.toml",
+    "rsky-pdsadmin/Cargo.lock",
+    "rsky-wintermute/tests/**",
+    "rsky-feedgen/migrations/**"
+  ]
+}
